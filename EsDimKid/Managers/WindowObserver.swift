@@ -117,6 +117,11 @@ class WindowObserver: ObservableObject {
         // Get the AXUIElement for the app
         let appElement = AXUIElementCreateApplication(pid)
 
+        // Cap how long AX queries to this app can block the main thread.
+        // Default is ~6s; a hung/slow target (Electron, Messages mid-wake) can
+        // freeze the UI for that long on every window switch.
+        AXUIElementSetMessagingTimeout(appElement, 0.5)
+
         // Add notifications
         for notification in notifications {
             AXObserverAddNotification(observer, appElement, notification as CFString, refcon)
@@ -175,6 +180,7 @@ class WindowObserver: ObservableObject {
         }
 
         let appElement = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(appElement, 0.5)
 
         switch highlightMode {
         case .singleWindow:

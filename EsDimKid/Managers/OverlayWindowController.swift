@@ -2,7 +2,9 @@ import AppKit
 
 private enum OverlayConstants {
     static let screenCornerRadius: CGFloat = 12.0
-    static let windowCornerRadius: CGFloat = 10.0
+    // macOS 26 chrome (incl. Messages) renders with ~12pt continuous corners;
+    // 10pt circular left a visible dim halo at the corners.
+    static let windowCornerRadius: CGFloat = 12.0
     static let defaultIntensity: Double = 0.35
     static let maxBlurRadius: Double = 30.0
     static let blurPerformanceThreshold: Double = 0.3
@@ -13,6 +15,57 @@ private enum OverlayConstants {
     static let bleedMultiplier: Double = 0.5
     static let blurVisibilityThreshold: Double = 0.005
     static let defaultOverlayColor = NSColor(red: 0.05, green: 0.05, blue: 0.05, alpha: 1.0)
+}
+
+// MARK: - Continuous rounded rect (squircle) path
+
+private extension CGMutablePath {
+    /// Append a continuous rounded rectangle (Apple-style squircle) to the path.
+    /// The fillet extends ~1.528× the nominal radius along each edge and uses
+    /// bezier control points that pull curvature toward the corner, approximating
+    /// `CALayer.cornerCurve = .continuous`. Not bit-exact, but visually matches
+    /// macOS window chrome far better than a circular arc of the same nominal radius.
+    func addSquircle(in rect: CGRect, cornerRadius: CGFloat) {
+        let limit = min(rect.width, rect.height) / 2
+        let r = min(max(cornerRadius, 0), limit)
+        guard r > 0, !rect.isEmpty else {
+            addRect(rect)
+            return
+        }
+
+        let a = min(r * 1.528665, limit)          // fillet length along each edge
+        let c = a * 0.37                           // bezier control offset from fillet endpoint
+
+        let x1 = rect.minX, x2 = rect.maxX
+        let y1 = rect.minY, y2 = rect.maxY
+
+        move(to: CGPoint(x: x1 + a, y: y1))
+        addLine(to: CGPoint(x: x2 - a, y: y1))
+        addCurve(
+            to: CGPoint(x: x2, y: y1 + a),
+            control1: CGPoint(x: x2 - c, y: y1),
+            control2: CGPoint(x: x2, y: y1 + c)
+        )
+        addLine(to: CGPoint(x: x2, y: y2 - a))
+        addCurve(
+            to: CGPoint(x: x2 - a, y: y2),
+            control1: CGPoint(x: x2, y: y2 - c),
+            control2: CGPoint(x: x2 - c, y: y2)
+        )
+        addLine(to: CGPoint(x: x1 + a, y: y2))
+        addCurve(
+            to: CGPoint(x: x1, y: y2 - a),
+            control1: CGPoint(x: x1 + c, y: y2),
+            control2: CGPoint(x: x1, y: y2 - c)
+        )
+        addLine(to: CGPoint(x: x1, y: y1 + a))
+        addCurve(
+            to: CGPoint(x: x1 + a, y: y1),
+            control1: CGPoint(x: x1, y: y1 + c),
+            control2: CGPoint(x: x1 + c, y: y1)
+        )
+        closeSubpath()
+    }
 }
 
 /// Manages overlay windows for dimming inactive areas of the screen.
@@ -234,24 +287,21 @@ class OverlayWindow: NSWindow, NSWindowDelegate {
 
 class OverlayView: NSView {
     var intensity: Double = OverlayConstants.defaultIntensity {
-        didSet { needsDisplay = true }
+        didSet { updateDimFill() }
     }
 
     var color: NSColor = OverlayConstants.defaultOverlayColor {
-        didSet { needsDisplay = true }
+        didSet { updateDimFill() }
     }
 
     var activeWindowFrames: [CGRect] = [] {
-        didSet {
-            updateBlurMask()
-            needsDisplay = true
-        }
+        didSet { updatePaths() }
     }
 
     var dimmingStyle: DimmingStyle = .dim {
         didSet {
             updateBlurVisibility()
-            needsDisplay = true
+            updateDimVisibility()
         }
     }
 
@@ -260,6 +310,8 @@ class OverlayView: NSView {
     }
 
     private var backdropLayer: CALayer?
+    private let dimLayer = CAShapeLayer()
+    private let blurMaskLayer = CAShapeLayer()
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -275,19 +327,36 @@ class OverlayView: NSView {
         wantsLayer = true
         layer?.backgroundColor = NSColor.clear.cgColor
         layer?.cornerRadius = OverlayConstants.screenCornerRadius
+        layer?.cornerCurve = .continuous
         layer?.masksToBounds = true
 
-        // Create backdrop layer for blur (private API)
+        // Dim fill: reusable shape layer. We never call needsDisplay / draw(_:)
+        // anymore — both dim fill and blur mask just swap their `path` on
+        // window switches, which is cheap and avoids full-screen rasterization.
+        dimLayer.frame = bounds
+        dimLayer.fillRule = .evenOdd
+        dimLayer.actions = ["path": NSNull(), "fillColor": NSNull(), "hidden": NSNull()]
+        layer?.addSublayer(dimLayer)
+        updateDimFill()
+        updateDimVisibility()
+
+        // Blur backdrop layer (private API) stacked above dim so blur shows
+        // on top of the dim color in the non-active region.
         if let backdrop = BackdropLayerHelper.createBackdropLayer() {
             backdrop.frame = bounds
             backdrop.cornerRadius = OverlayConstants.screenCornerRadius
+            backdrop.cornerCurve = .continuous
             backdropLayer = backdrop
             layer?.addSublayer(backdrop)
 
-            // Set initial blur and saturation (both handled by updateBlurRadius)
+            blurMaskLayer.frame = bounds
+            blurMaskLayer.fillRule = .evenOdd
+            blurMaskLayer.actions = ["path": NSNull()]
+
             updateBlurRadius()
         }
 
+        updatePaths()
         updateBlurVisibility()
     }
 
@@ -330,79 +399,62 @@ class OverlayView: NSView {
         CATransaction.commit()
     }
 
-    private func updateBlurMask() {
-        guard let backdrop = backdropLayer else { return }
-
+    private func updateDimVisibility() {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-
-        if activeWindowFrames.isEmpty {
-            // No active windows - blur entire screen
-            backdrop.mask = nil
-        } else {
-            // Create mask with cutouts for active windows
-            let maskLayer = CAShapeLayer()
-            maskLayer.frame = bounds
-
-            let path = CGMutablePath()
-            // Full bounds (with rounded corners to match screen)
-            path.addRoundedRect(in: bounds, cornerWidth: OverlayConstants.screenCornerRadius, cornerHeight: OverlayConstants.screenCornerRadius)
-            // Cut out active windows using even-odd (with rounded corners to match macOS windows)
-            for frame in activeWindowFrames {
-                let clippedFrame = frame.intersection(bounds)
-                if !clippedFrame.isEmpty {
-                    path.addRoundedRect(in: clippedFrame, cornerWidth: OverlayConstants.windowCornerRadius, cornerHeight: OverlayConstants.windowCornerRadius)
-                }
-            }
-
-            maskLayer.path = path
-            maskLayer.fillRule = .evenOdd
-            backdrop.mask = maskLayer
-        }
-
+        dimLayer.isHidden = !dimmingStyle.hasDim
         CATransaction.commit()
     }
 
-    override func draw(_ dirtyRect: NSRect) {
-        guard let context = NSGraphicsContext.current?.cgContext else { return }
+    private func updateDimFill() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        dimLayer.fillColor = color.withAlphaComponent(intensity).cgColor
+        CATransaction.commit()
+    }
 
-        // Clear
-        context.clear(bounds)
+    /// Builds the dim/cutout path and applies it to both the dim fill and the
+    /// blur mask in one CATransaction. The view's layer has `cornerRadius` +
+    /// `cornerCurve = .continuous` + `masksToBounds`, so the outer bound is
+    /// clipped to a squircle automatically — the path itself just needs the
+    /// full rect plus cutouts for active windows.
+    private func updatePaths() {
+        let path = CGMutablePath()
+        path.addRect(bounds)
 
-        guard dimmingStyle.hasDim else { return }
-
-        // Draw dim overlay with cutouts using even-odd fill
-        let fillColor = color.withAlphaComponent(intensity)
-        context.setFillColor(fillColor.cgColor)
-
-        context.beginPath()
-
-        // Rounded rect for screen bounds
-        let screenPath = CGPath(roundedRect: bounds, cornerWidth: OverlayConstants.screenCornerRadius, cornerHeight: OverlayConstants.screenCornerRadius, transform: nil)
-        context.addPath(screenPath)
-
-        // Cut out active windows (with rounded corners to match macOS windows)
         for frame in activeWindowFrames {
-            let clippedFrame = frame.intersection(bounds)
-            if !clippedFrame.isEmpty {
-                let roundedPath = CGPath(roundedRect: clippedFrame, cornerWidth: OverlayConstants.windowCornerRadius, cornerHeight: OverlayConstants.windowCornerRadius, transform: nil)
-                context.addPath(roundedPath)
+            let clipped = frame.intersection(bounds)
+            if !clipped.isEmpty {
+                path.addSquircle(in: clipped, cornerRadius: OverlayConstants.windowCornerRadius)
             }
         }
 
-        context.fillPath(using: .evenOdd)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        dimLayer.path = path
+
+        if let backdrop = backdropLayer {
+            if activeWindowFrames.isEmpty {
+                backdrop.mask = nil
+            } else {
+                blurMaskLayer.path = path
+                if backdrop.mask !== blurMaskLayer {
+                    backdrop.mask = blurMaskLayer
+                }
+            }
+        }
+        CATransaction.commit()
     }
 
     override func layout() {
         super.layout()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        dimLayer.frame = bounds
         backdropLayer?.frame = bounds
-        // Update mask frame directly here (updateBlurMask has its own transaction)
-        if let mask = backdropLayer?.mask {
-            mask.frame = bounds
-        }
+        blurMaskLayer.frame = bounds
         CATransaction.commit()
+        updatePaths()
     }
 
     override var isFlipped: Bool {

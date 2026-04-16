@@ -51,17 +51,17 @@ final class DimmingCoordinator {
     private func setupSubscriptions() {
         let manager = DimmingManager.shared
 
-        // Subscribe to active window changes
+        // All publishers below are mutated on @MainActor, so sinks fire on the
+        // main thread synchronously. Dispatching back to main just adds a runloop
+        // tick of latency on every window switch / setting change.
+
         windowObserver.$activeWindowFrame
-            .receive(on: DispatchQueue.main)
             .sink { [weak self] frame in
                 self?.overlayController.updateMask(for: frame)
             }
             .store(in: &cancellables)
 
-        // Subscribe to dimming style changes
         manager.$dimmingStyle
-            .receive(on: DispatchQueue.main)
             .sink { [weak self] style in
                 let enabled = style.isEnabled
                 if enabled {
@@ -76,42 +76,36 @@ final class DimmingCoordinator {
             .store(in: &cancellables)
 
         manager.$intensity
-            .receive(on: DispatchQueue.main)
             .sink { [weak self] intensity in
                 self?.overlayController.setIntensity(intensity)
             }
             .store(in: &cancellables)
 
         manager.$color
-            .receive(on: DispatchQueue.main)
             .sink { [weak self] color in
                 self?.overlayController.setColor(color)
             }
             .store(in: &cancellables)
 
         manager.$animationDuration
-            .receive(on: DispatchQueue.main)
             .sink { [weak self] duration in
                 self?.overlayController.animationDuration = duration
             }
             .store(in: &cancellables)
 
         manager.$highlightMode
-            .receive(on: DispatchQueue.main)
             .sink { [weak self] mode in
                 self?.windowObserver.highlightMode = mode
             }
             .store(in: &cancellables)
 
         manager.$blurRadius
-            .receive(on: DispatchQueue.main)
             .sink { [weak self] radius in
                 self?.overlayController.setBlurRadius(radius)
             }
             .store(in: &cancellables)
 
         manager.$fnKeyDisables
-            .receive(on: DispatchQueue.main)
             .sink { enabled in
                 if enabled {
                     HotkeyManager.shared.startFnKeyMonitoring()
@@ -122,7 +116,6 @@ final class DimmingCoordinator {
             .store(in: &cancellables)
 
         manager.$globalShortcut
-            .receive(on: DispatchQueue.main)
             .sink { shortcut in
                 HotkeyManager.shared.registerGlobalHotkey(
                     key: shortcut.key,
