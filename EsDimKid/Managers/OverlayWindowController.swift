@@ -1,7 +1,7 @@
 import AppKit
 
 private enum OverlayConstants {
-    static let screenCornerRadius: CGFloat = 12.0
+    static let screenCornerRadius: CGFloat = 0.0
     // macOS 26 chrome (incl. Messages) renders with ~12pt continuous corners;
     // 10pt circular left a visible dim halo at the corners.
     static let windowCornerRadius: CGFloat = 12.0
