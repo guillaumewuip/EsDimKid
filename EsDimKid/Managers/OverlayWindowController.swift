@@ -256,6 +256,10 @@ class OverlayWindow: NSWindow, NSWindowDelegate {
 
         self.delegate = self
 
+        // Programmatic NSWindows default to isReleasedWhenClosed; ARC owns these
+        // windows, so close() must not release them out from under AppKit.
+        self.isReleasedWhenClosed = false
+
         overlayView = OverlayView(frame: screen.frame)
 
         // Configure window for basic overlay behavior
