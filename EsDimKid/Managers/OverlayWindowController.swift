@@ -102,8 +102,9 @@ final class OverlayWindowController {
         isShowing = false
 
         for (_, window) in overlayWindows {
-            animateFadeOut(window) {
+            animateFadeOut(window) { [weak self] in
                 Task { @MainActor in
+                    guard self?.isShowing != true else { return }
                     window.orderOut(nil)
                 }
             }
