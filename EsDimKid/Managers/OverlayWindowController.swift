@@ -171,23 +171,26 @@ final class OverlayWindowController {
     }
 
     func updateForScreenChanges() {
-        // Remove overlays for disconnected screens
-        let currentScreens = Set(NSScreen.screens)
-        for screen in overlayWindows.keys where !currentScreens.contains(screen) {
-            overlayWindows[screen]?.close()
-            overlayWindows.removeValue(forKey: screen)
-        }
+        let currentScreens = NSScreen.screens
+        var refreshed: [NSScreen: OverlayWindow] = [:]
 
-        // Add overlays for new screens
-        for screen in currentScreens where overlayWindows[screen] == nil {
-            let window = createOverlayWindow(for: screen)
-            overlayWindows[screen] = window
-            if isShowing {
-                window.orderFront(nil)
+        for screen in currentScreens {
+            if let existing = overlayWindows.removeValue(forKey: screen) {
+                refreshed[screen] = existing
+            } else {
+                let window = createOverlayWindow(for: screen)
+                refreshed[screen] = window
+                if isShowing {
+                    window.orderFront(nil)
+                }
             }
         }
 
-        // Update existing overlay positions
+        for window in overlayWindows.values {
+            window.close()
+        }
+        overlayWindows = refreshed
+
         for (screen, window) in overlayWindows {
             window.setFrame(screen.frame, display: true)
         }
