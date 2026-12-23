@@ -157,6 +157,7 @@ final class DimmingCoordinator {
         ) { [weak self] _ in
             Task { @MainActor in
                 self?.overlayController.updateForScreenChanges()
+                self?.windowObserver.updateActiveWindowFrame()
             }
         }
 
